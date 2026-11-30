@@ -47,6 +47,7 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 	body, _ := json.Marshal(map[string]any{"order_id": orderID, "amount_cents": amountCents, "card": card})
 
 	result := Unavailable
+	sawUnknown := false
 	key := newID()
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		code, err := p.post(ctx, key, body)
@@ -56,7 +57,10 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 		case err == nil && code == http.StatusPaymentRequired:
 			log.Printf("payfast order=%d attempt=%d result=%s next_wait=none", orderID, attempt, describe(code, err))
 			return Declined
+		case err != nil && refused(err):
+			result = Unavailable
 		case err != nil:
+			sawUnknown = true
 			result = Unknown
 		default:
 			result = Unavailable
@@ -69,6 +73,9 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 		wait := backoffWait(attempt)
 		log.Printf("payfast order=%d attempt=%d result=%s next_wait=%dms", orderID, attempt, describe(code, err), wait.Milliseconds())
 		time.Sleep(wait)
+	}
+	if sawUnknown {
+		return Unknown
 	}
 	return result
 }
