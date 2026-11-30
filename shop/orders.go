@@ -53,21 +53,45 @@ func (s *server) createOrder(w http.ResponseWriter, r *http.Request) {
 	key := r.Header.Get("Idempotency-Key")
 	hash := requestHash(in)
 
-	// same key as before: send back the first answer
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+
 	if key != "" {
-		prev, found, err := findKey(ctx, s.db, key, opCreateOrder)
+		claimed, err := claimKey(ctx, tx, key, opCreateOrder, hash)
 		if err != nil {
 			internal(w, err)
 			return
 		}
-		if found {
-			replay(prev).write(w)
+		if !claimed {
+			tx.Rollback(ctx)
+			prev, found, err := findKey(ctx, s.db, key, opCreateOrder)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			if found {
+				if prev.hash != hash {
+					problem(http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "idempotency key was already used with a different request body", 0).write(w)
+					return
+				}
+				if prev.code == nil {
+					problem(http.StatusConflict, "REQUEST_IN_PROGRESS", "a request with this idempotency key is already in progress", 0).write(w)
+					return
+				}
+				replay(prev).write(w)
+				return
+			}
+			problem(http.StatusConflict, "REQUEST_IN_PROGRESS", "a request with this idempotency key is already in progress", 0).write(w)
 			return
 		}
 	}
 
 	o := order{ItemID: in.ItemID, Qty: in.Qty, AmountCents: price * in.Qty, Status: "PENDING"}
-	err := s.db.QueryRow(ctx,
+	err = tx.QueryRow(ctx,
 		`INSERT INTO orders (item_id, qty, amount_cents, card_last4, status)
 		 VALUES ($1, $2, $3, $4, 'PENDING') RETURNING id`,
 		o.ItemID, o.Qty, o.AmountCents, in.Card[len(in.Card)-4:]).Scan(&o.ID)
@@ -75,18 +99,34 @@ func (s *server) createOrder(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
+	if err := tx.Commit(ctx); err != nil {
+		internal(w, err)
+		return
+	}
 
 	res := s.payfast.Charge(ctx, o.ID, o.AmountCents, in.Card)
 	resp := outcome(&o, res)
-	if err := s.setStatus(ctx, s.db, &o); err != nil {
+
+	tx2, err := s.db.Begin(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx2.Rollback(ctx)
+
+	if err := s.setStatus(ctx, tx2, &o); err != nil {
 		internal(w, err)
 		return
 	}
 	if key != "" {
-		if err := saveKey(ctx, s.db, key, opCreateOrder, hash, resp); err != nil {
+		if err := saveKey(ctx, tx2, key, opCreateOrder, resp); err != nil {
 			internal(w, err)
 			return
 		}
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		internal(w, err)
+		return
 	}
 	resp.write(w)
 }

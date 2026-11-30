@@ -28,6 +28,17 @@ func requestHash(in orderRequest) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func claimKey(ctx context.Context, q dbtx, key, op, hash string) (bool, error) {
+	tag, err := q.Exec(ctx,
+		`INSERT INTO idempotency_keys (key, operation, request_hash)
+		 VALUES ($1, $2, $3) ON CONFLICT (key, operation) DO NOTHING`,
+		key, op, hash)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // findKey looks for a key that was used before.
 func findKey(ctx context.Context, q dbtx, key, op string) (prev storedResponse, found bool, err error) {
 	err = q.QueryRow(ctx,
@@ -40,11 +51,10 @@ func findKey(ctx context.Context, q dbtx, key, op string) (prev storedResponse, 
 }
 
 // saveKey remembers the answer, so a retry with the same key gets the same answer.
-func saveKey(ctx context.Context, q dbtx, key, op, hash string, resp response) error {
+func saveKey(ctx context.Context, q dbtx, key, op string, resp response) error {
 	_, err := q.Exec(ctx,
-		`INSERT INTO idempotency_keys (key, operation, request_hash, status_code, response_body)
-		 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (key, operation) DO NOTHING`,
-		key, op, hash, resp.code, resp.body)
+		`UPDATE idempotency_keys SET status_code = $3, response_body = $4 WHERE key = $1 AND operation = $2`,
+		key, op, resp.code, resp.body)
 	return err
 }
 
