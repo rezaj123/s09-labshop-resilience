@@ -100,7 +100,7 @@ func consume(ctx context.Context, db *pgxpool.Pool, url string) error {
 	if err := ch.Qos(10, 0, false); err != nil {
 		return err
 	}
-	msgs, err := ch.Consume(queue, "kitchen", true, false, false, false, nil)
+	msgs, err := ch.Consume(queue, "kitchen", false, false, false, false, nil)
 	if err != nil {
 		return err
 	}
@@ -108,6 +108,13 @@ func consume(ctx context.Context, db *pgxpool.Pool, url string) error {
 	for d := range msgs {
 		if err := handle(ctx, db, d.Body); err != nil {
 			log.Printf("could not handle message %s: %v", d.MessageId, err)
+			if nackErr := d.Nack(false, true); nackErr != nil {
+				log.Printf("could not nack message %s: %v", d.MessageId, nackErr)
+			}
+			continue
+		}
+		if err := d.Ack(false); err != nil {
+			log.Printf("could not ack message %s: %v", d.MessageId, err)
 		}
 	}
 	return errors.New("channel closed")
@@ -116,12 +123,30 @@ func consume(ctx context.Context, db *pgxpool.Pool, url string) error {
 // handle makes a ticket for a paid order.
 func handle(ctx context.Context, db *pgxpool.Pool, body []byte) error {
 	var ev envelope
-	if err := json.Unmarshal(body, &ev); err != nil || ev.Data.OrderID == 0 {
+	if err := json.Unmarshal(body, &ev); err != nil || ev.Data.OrderID == 0 || ev.EventID == "" {
 		log.Printf("dropping a malformed message: %s", body)
 		return nil
 	}
-	if _, err := db.Exec(ctx, `INSERT INTO tickets (order_id, item_id, qty) VALUES ($1, $2, $3)`,
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO processed_events (event_id) VALUES ($1) ON CONFLICT (event_id) DO NOTHING`,
+		ev.EventID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		log.Printf("duplicate event=%s for order=%d ignored", ev.EventID, ev.Data.OrderID)
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO tickets (order_id, item_id, qty) VALUES ($1, $2, $3)`,
 		ev.Data.OrderID, ev.Data.ItemID, ev.Data.Qty); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 	log.Printf("ticket for order=%d (item %d x%d)", ev.Data.OrderID, ev.Data.ItemID, ev.Data.Qty)
