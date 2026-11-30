@@ -33,8 +33,11 @@ type PayFast struct {
 	client *http.Client
 }
 
-func NewPayFast(base string) *PayFast {
-	return &PayFast{base: base, client: &http.Client{}}
+func NewPayFast(base string, timeout time.Duration) *PayFast {
+	if timeout <= 0 {
+		timeout = 800 * time.Millisecond
+	}
+	return &PayFast{base: base, client: &http.Client{Timeout: timeout}}
 }
 
 // Charge charges the card for one order.
