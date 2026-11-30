@@ -47,8 +47,8 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 	body, _ := json.Marshal(map[string]any{"order_id": orderID, "amount_cents": amountCents, "card": card})
 
 	result := Unavailable
+	key := newID()
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		key := newID()
 		code, err := p.post(ctx, key, body)
 		switch {
 		case err == nil && (code == http.StatusCreated || code == http.StatusOK):
