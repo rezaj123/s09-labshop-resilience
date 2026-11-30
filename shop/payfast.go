@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"strconv"
@@ -47,28 +48,49 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 
 	result := Unavailable
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		key := newID() // PayFast requires an Idempotency-Key
+		key := newID()
 		code, err := p.post(ctx, key, body)
 		switch {
 		case err == nil && (code == http.StatusCreated || code == http.StatusOK):
 			return Charged
 		case err == nil && code == http.StatusPaymentRequired:
-			result = Declined
+			log.Printf("payfast order=%d attempt=%d result=%s next_wait=none", orderID, attempt, describe(code, err))
+			return Declined
 		case err != nil:
 			result = Unknown
 		default:
 			result = Unavailable
 		}
 
-		if attempt == maxAttempts {
+		if !isRetryable(code, err) || attempt == maxAttempts {
 			log.Printf("payfast order=%d attempt=%d result=%s next_wait=none", orderID, attempt, describe(code, err))
 			break
 		}
-		wait := time.Second
+		wait := backoffWait(attempt)
 		log.Printf("payfast order=%d attempt=%d result=%s next_wait=%dms", orderID, attempt, describe(code, err), wait.Milliseconds())
 		time.Sleep(wait)
 	}
 	return result
+}
+
+func isRetryable(code int, err error) bool {
+	if err != nil {
+		return true
+	}
+	switch code {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func backoffWait(attempt int) time.Duration {
+	maxWait := 200 * time.Millisecond << (attempt - 1)
+	if maxWait > time.Second {
+		maxWait = time.Second
+	}
+	return time.Duration(mrand.IntN(int(maxWait/time.Millisecond))) * time.Millisecond
 }
 
 // Find tells whether PayFast holds a successful charge for this order.
