@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -27,11 +28,79 @@ const (
 	Unknown                         // the request may have reached PayFast, but no answer came back
 )
 
-const maxAttempts = 3
+const (
+	maxAttempts      = 3
+	failureThreshold = 3
+	openDuration     = 5 * time.Second
+)
+
+type circuitState int
+
+const (
+	circuitClosed circuitState = iota
+	circuitOpen
+	circuitHalfOpen
+)
+
+type circuitBreaker struct {
+	mu               sync.Mutex
+	state            circuitState
+	failures         int
+	openedAt         time.Time
+	halfOpenInFlight bool
+}
+
+func (cb *circuitBreaker) allow() (bool, bool) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	switch cb.state {
+	case circuitClosed:
+		return true, false
+	case circuitOpen:
+		if time.Since(cb.openedAt) >= openDuration {
+			cb.state = circuitHalfOpen
+			cb.halfOpenInFlight = true
+			return true, true
+		}
+		return false, false
+	case circuitHalfOpen:
+		if cb.halfOpenInFlight {
+			return false, false
+		}
+		cb.halfOpenInFlight = true
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func (cb *circuitBreaker) record(res ChargeResult, wasHalfOpen bool) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if wasHalfOpen {
+		cb.halfOpenInFlight = false
+	}
+	if res == Charged || res == Declined {
+		cb.state = circuitClosed
+		cb.failures = 0
+		return
+	}
+	if wasHalfOpen {
+		cb.state = circuitOpen
+		cb.openedAt = time.Now()
+		return
+	}
+	cb.failures++
+	if cb.failures >= failureThreshold {
+		cb.state = circuitOpen
+		cb.openedAt = time.Now()
+	}
+}
 
 type PayFast struct {
-	base   string
-	client *http.Client
+	base    string
+	client  *http.Client
+	breaker circuitBreaker
 }
 
 func NewPayFast(base string, timeout time.Duration) *PayFast {
@@ -44,6 +113,17 @@ func NewPayFast(base string, timeout time.Duration) *PayFast {
 // Charge charges the card for one order.
 // PayFast is sometimes flaky on the café wifi, so we try a few times.
 func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, card string) ChargeResult {
+	allowed, halfOpen := p.breaker.allow()
+	if !allowed {
+		log.Printf("payfast order=%d circuit=open next_wait=none", orderID)
+		return Unavailable
+	}
+	res := p.chargeWithRetries(ctx, orderID, amountCents, card)
+	p.breaker.record(res, halfOpen)
+	return res
+}
+
+func (p *PayFast) chargeWithRetries(ctx context.Context, orderID int64, amountCents int, card string) ChargeResult {
 	body, _ := json.Marshal(map[string]any{"order_id": orderID, "amount_cents": amountCents, "card": card})
 
 	result := Unavailable
